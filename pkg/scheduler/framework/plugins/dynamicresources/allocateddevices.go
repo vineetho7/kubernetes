@@ -96,12 +96,18 @@ type allocatedDevices struct {
 	enabledConsumableCapacity       bool
 	enabledSharedConsumableCapacity bool
 	counters                        map[structured.SharedDeviceID][]resourceapi.CounterSetConsumption
+	// With DRAConsumableCapacity disabled, claims that got shares of one
+	// device while it was enabled are each read as holding that device, so
+	// removing one of them must not drop the device while another still holds it.
+	// idHolders records which allocated claims hold each device in ids.
+	idHolders map[structured.DeviceID]sets.Set[types.UID]
 }
 
 func newAllocatedDevices(logger klog.Logger) *allocatedDevices {
 	return &allocatedDevices{
 		logger:                          logger,
 		ids:                             sets.New[structured.DeviceID](),
+		idHolders:                       make(map[structured.DeviceID]sets.Set[types.UID]),
 		shareIDs:                        sets.New[structured.SharedDeviceID](),
 		capacities:                      structured.NewConsumedCapacityCollection(),
 		invalidCapacities:               make(map[types.UID]error),
@@ -263,6 +269,10 @@ func (a *allocatedDevices) addDevices(claim *resourceapi.ResourceClaim) {
 	a.revision++
 	for _, deviceID := range deviceIDs {
 		a.ids.Insert(deviceID)
+		if a.idHolders[deviceID] == nil {
+			a.idHolders[deviceID] = sets.New[types.UID]()
+		}
+		a.idHolders[deviceID].Insert(claim.UID)
 	}
 	for _, shareID := range shareIDs {
 		a.shareIDs.Insert(shareID)
@@ -331,6 +341,13 @@ func (a *allocatedDevices) removeDevices(claim *resourceapi.ResourceClaim) {
 	defer a.mutex.Unlock()
 	a.revision++
 	for _, deviceID := range deviceIDs {
+		// A nil set (device never recorded) deletes nothing and has length 0.
+		holders := a.idHolders[deviceID]
+		holders.Delete(claim.UID)
+		if holders.Len() > 0 {
+			continue
+		}
+		delete(a.idHolders, deviceID)
 		a.ids.Delete(deviceID)
 	}
 	for _, shareID := range shareIDs {
